@@ -712,9 +712,10 @@ function Models({ models, setModels, selected, setSelected }) {
     }, 50);
   };
   useEffect(() => {
-    if (!running || !models.length) return;
+    const local = models.filter((m) => !m.disk);
+    if (!running || !local.length) return;
     const timer = setTimeout(() => {
-      const m = models[tick % models.length];
+      const m = local[tick % local.length];
       const learner = m.learner || G.createLearner(m.w, m.seed + m.holes);
       const strokes = G.reinforce(learner, 200, m.players, m.lr, m.mix);
       const patch = { learner, w: [...learner.w], holes: m.holes + 200, chunks: m.chunks + 1, sum: m.sum + strokes };
@@ -756,6 +757,27 @@ function App() {
       localStorage.setItem("models", JSON.stringify(models.map(({ learner, snaps, ...m }) => m)));
     } catch {}
   }, [stamp]);
+  useEffect(() => {
+    if (location.hostname !== "localhost") return;
+    const sync = async () => {
+      try {
+        const files = await (await fetch("/models")).json();
+        setModels((ms) => {
+          const byId = new Map(ms.map((m) => [m.id, m]));
+          files.forEach((f) => {
+            const old = byId.get(f.id);
+            if (old && old.holes === f.holes) return;
+            const snaps = [...(old?.snaps || []).slice(-99), { label: f.holes + " holes", w: f.w }];
+            byId.set(f.id, { ...f, disk: true, chunks: 0, sum: 0, snaps });
+          });
+          return [...byId.values()];
+        });
+      } catch {}
+    };
+    sync();
+    const timer = setInterval(sync, 5000);
+    return () => clearInterval(timer);
+  }, []);
   const load = ({ best }) => {
     const id = Date.now();
     setModels((ms) => [...ms, { id, name: "Loaded " + (ms.length + 1), players: 4, mix: false, lr: 0.003, seed: 7, w: best.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Loaded", w: best.w }] }]);
