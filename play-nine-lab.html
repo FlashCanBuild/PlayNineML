@@ -111,10 +111,13 @@ function encode(turn, players, card, phase, seen) {
 }
 function forward(w, x) {
   let k = 0;
+  const on = [];
+  for (let i = 0; i < IN; i++) if (x[i]) on.push(i);
   const hidden = [];
   for (let j = 0; j < HID; j++) {
     let sum = 0;
-    for (let i = 0; i < IN; i++) sum += w[k++] * x[i];
+    for (const i of on) sum += w[k + i] * x[i];
+    k += IN;
     hidden.push(Math.tanh(sum + w[k++]));
   }
   const out = [];
@@ -123,16 +126,16 @@ function forward(w, x) {
     for (let j = 0; j < HID; j++) sum += w[k++] * hidden[j];
     out.push(sum + w[k++]);
   }
-  return { hidden, out };
+  return { hidden, out, on };
 }
 function think(w, x, legal) {
-  const { hidden, out } = forward(w, x);
+  const { hidden, out, on } = forward(w, x);
   const top = Math.max(...legal.map((a) => out[a]));
   const exp = legal.map((a) => Math.exp(out[a] - top));
   const total = exp.reduce((a, b) => a + b, 0);
   const probs = Array(OUT).fill(0);
   legal.forEach((a, i) => (probs[a] = exp[i] / total));
-  return { hidden, probs, action: probs.indexOf(Math.max(...probs)) };
+  return { hidden, probs, on, action: probs.indexOf(Math.max(...probs)) };
 }
 const ACTIONS = (a) => a < 8 ? "replace " + where(a) : a < 16 ? "flip " + where(a - 8) : a === 16 ? "draw from the deck" : "skip";
 function takeTurn(turn, players, piles, bot, forced) {
@@ -152,12 +155,13 @@ function takeTurn(turn, players, piles, bot, forced) {
       if (bot.record) bot.record.push({ x: encode(turn, players, card, phase, seen), legal, a });
       return a;
     }
-    const t = think(bot.w, encode(turn, players, card, phase, seen), legal);
+    const x = encode(turn, players, card, phase, seen);
+    const t = think(bot.w, x, legal);
     brain.push({ ...t, phase, card });
     if (bot.record) {
       let roll = bot.random();
       const a = legal.find((o) => (roll -= t.probs[o]) <= 0) ?? t.action;
-      bot.record.push({ x: encode(turn, players, card, phase, seen), legal, a, p: t.probs[a], seat: turn });
+      bot.record.push({ x, legal, a, p: t.probs[a], seat: turn });
       return a;
     }
     return t.action;
@@ -387,7 +391,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         const miss = reward - predict(L.value, x);
         for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += 0.0005 * miss * x[i];
         L.value[IN] += 0.0005 * miss;
-        const { hidden, probs } = think(L.w, x, legal);
+        const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
         const push = (adv > 0 ? ratio < 1.2 : ratio > 0.8) ? adv * ratio : 0;
         const entropy = -legal.reduce((s, o) => s + probs[o] * Math.log(probs[o] + 1e-9), 0);
@@ -404,7 +408,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         for (let j = 0; j < HID; j++) {
           const d = blame[j] * (1 - hidden[j] * hidden[j]);
           const start = j * (IN + 1);
-          for (let i = 0; i < IN; i++) if (x[i]) grad[start + i] += d * x[i];
+          for (const i of on) grad[start + i] += d * x[i];
           grad[start + IN] += d;
         }
       }
@@ -436,12 +440,12 @@ function Line({ title, series, mark, labels }) {
   const n = Math.max(0, ...series.map((s) => s.data.length));
   if (!n) return null;
   const lo = Math.min(...all), hi = Math.max(...all), span = hi - lo || 1;
-  const x = (i) => 8 + (n > 1 ? (i / (n - 1)) * 284 : 142);
+  const x = (i, len) => 8 + (len > 1 ? (i / (len - 1)) * 284 : 142);
   const y = (v) => 108 - ((v - lo) / span) * 100;
   return html`<div class="card"><h3>${title}</h3>
     <svg viewBox="0 0 300 116">${mark !== undefined && html`<line x1="8" x2="292" y1=${y(mark)} y2=${y(mark)} stroke="currentColor" stroke-dasharray="3 4" />`}
-    ${series.map((s, k) => html`<g key=${k} class=${"c" + (k % 6)}><polyline points=${s.data.map((v, i) => x(i) + "," + y(v)).join(" ")} />
-      ${s.data.map((v, i) => html`<circle key=${i} cx=${x(i)} cy=${y(v)} r="2"><title>${s.name}, ${labels ? "card " + labels[i] : "point " + (i + 1)}: ${v.toFixed(2)}</title></circle>`)}</g>`)}</svg>
+    ${series.map((s, k) => html`<g key=${k} class=${"c" + (k % 6)}><polyline points=${s.data.map((v, i) => x(i, s.data.length) + "," + y(v)).join(" ")} />
+      ${s.data.map((v, i) => html`<circle key=${i} cx=${x(i, s.data.length)} cy=${y(v)} r="2"><title>${s.name}, ${labels ? "card " + labels[i] : "point " + (i + 1)}: ${v.toFixed(2)}</title></circle>`)}</g>`)}</svg>
     <small>${series.map((s, k) => s.data.length ? html`<span key=${k} class=${"t" + (k % 6)}>${s.name}: ${s.data.at(-1).toFixed(2)} · </span>` : null)} range ${lo.toFixed(1)} to ${hi.toFixed(1)}</small></div>`;
 }
 
@@ -645,6 +649,54 @@ function Play({ run }) {
       ${g.log.slice(0, 12).map((l, i) => html`<div key=${i}><small>${l}</small></div>`)}</div>`}</div>`;
 }
 
+function wants(w, x, legal) {
+  const hidden = [];
+  for (let j = 0; j < G.HID; j++) {
+    const start = j * (G.IN + 1);
+    let sum = w[start + G.IN];
+    for (let i = 0; i < G.IN; i++) if (x[i]) sum += w[start + i] * x[i];
+    hidden.push(Math.tanh(sum));
+  }
+  const out = legal.map((o) => {
+    const start = (G.IN + 1) * G.HID + o * (G.HID + 1);
+    return hidden.reduce((s, h, j) => s + h * w[start + j], w[start + G.HID]);
+  });
+  const top = Math.max(...out);
+  const exp = out.map((v) => Math.exp(v - top));
+  return exp[legal.indexOf(0)] / exp.reduce((a, b) => a + b, 0);
+}
+function samples(w) {
+  const record = [];
+  const bot = { same: false, w, record, random: G.mulberry32(5) };
+  for (let h = 0; record.length < 300 && h < 100; h++) G.playHole(40000000 + h, [bot, bot]);
+  return record.filter((d) => d.x[163] === 1).slice(0, 100);
+}
+function Meaning({ w }) {
+  const maps = useMemo(() => {
+    const data = samples(w);
+    return [0, 4].map((slot) => [null, ...VALUES].map((there) => VALUES.map((_, hand) => mean(data.map(({ x, legal }) => {
+      const y = [...x];
+      for (let i = 0; i < 15; i++) y[slot * 15 + i] = 0;
+      if (there === null) y[slot * 15] = 1;
+      else y[slot * 15 + 1 + VALUES.indexOf(there)] = 1;
+      for (let i = 0; i < 14; i++) y[120 + i] = +(i === hand);
+      return wants(w, y, legal);
+    })))));
+  }, [w]);
+  const groups = [["Is a card hidden", (i) => i < 120 && i % 15 === 0], ["Your card values", (i) => i < 120 && i % 15 > 0], ["Card in hand", (i) => i >= 120 && i < 134], ["Next player", (i) => i >= 134 && i < 149], ["Card counts", (i) => i >= 149 && i < 163], ["Scores and table", (i) => i >= 163]];
+  const strength = groups.map(([, test]) => {
+    const columns = [...Array(G.IN).keys()].filter(test);
+    return Math.round(100 * mean(columns.map((i) => mean([...Array(G.HID).keys()].map((j) => Math.abs(w[j * (G.IN + 1) + i]))))));
+  });
+  const titles = ["How much it wants to replace card 1, by what card 1 is", "How much it wants to put the card on top of its partner, by what the partner below is"];
+  return html`<div>${maps.map((map, m) => {
+    const max = Math.max(...map.flat(), 0.001);
+    return html`<div class="card scroll" key=${m}><h3>${titles[m]}</h3><small>Columns: card in hand. Darker means a stronger want.</small>
+      <table><thead><tr><th></th>${VALUES.map((v) => html`<th key=${v}>${v}</th>`)}</tr></thead>
+      <tbody>${map.map((row, r) => html`<tr key=${r}><th>${r ? VALUES[r - 1] : "hidden"}</th>${row.map((p, c) => html`<td key=${c} title=${(100 * p).toFixed(1) + "%"} style=${{ background: "rgba(40,160,90," + p / max + ")" }}>${Math.round(100 * p)}</td>`)}</tr>`)}</tbody></table></div>`;
+  })}
+    <${Bars} title="Average weight strength per input, by topic (×100)" labels=${groups.map((g) => g[0])} values=${strength} /></div>`;
+}
 function Brain({ snaps }) {
   const [at, setAt] = useState(null);
   const [diff, setDiff] = useState(false);
@@ -672,11 +724,12 @@ function Brain({ snaps }) {
   };
   const moved = snaps.map((s, n) => (n ? Math.sqrt(s.w.reduce((t, v, k) => t + (v - snaps[n - 1].w[k]) ** 2, 0)) : 0));
   return html`<div>
-    <div class="row"><label><input type="checkbox" checked=${diff} onChange=${(e) => setDiff(e.target.checked)} /> Show only what changed since the previous snapshot</label></div>
+    
     <label class="wide">${snap.label} (snapshot ${i + 1} of ${snaps.length})<input type="range" min="0" max=${snaps.length - 1} value=${i} onChange=${(e) => setAt(Number(e.target.value) === snaps.length - 1 ? null : Number(e.target.value))} /></label>
-    <p><small>Each row is a neuron, each column an input. Green is positive, orange negative, stronger color means bigger. Tap a cell to follow that weight.</small></p>
+    <${Meaning} w=${snap.w} />
+    <details><summary>Raw weights</summary><div class="row"><label><input type="checkbox" checked=${diff} onChange=${(e) => setDiff(e.target.checked)} /> Show only what changed since the previous snapshot</label></div><p><small>Each row is a neuron, each column an input. Green is positive, orange negative, stronger color means bigger. Tap a cell to follow that weight.</small></p>
     <canvas ref=${canvas} class="wide" width="668" height="256" onClick=${pick}></canvas>
-    <${Line} title=${"Neuron " + (cell[1] + 1) + " × " + (cell[0] === G.IN ? "bias" : inputName(cell[0]))} series=${[{ name: "Weight", data: snaps.map((s) => s.w[index]) }]} />
+    <${Line} title=${"Neuron " + (cell[1] + 1) + " × " + (cell[0] === G.IN ? "bias" : inputName(cell[0]))} series=${[{ name: "Weight", data: snaps.map((s) => s.w[index]) }]} /></details>
     <${Line} title="How far the whole brain moved per snapshot" series=${[{ name: "Change", data: moved }]} /></div>`;
 }
 const SIZES = [2, 4, 6];
@@ -692,6 +745,8 @@ function stored() {
     return [];
   }
 }
+const LOCAL = location.hostname === "localhost";
+const send = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 function Models({ models, setModels, selected, setSelected }) {
   const [form, setForm] = useState({ players: 4, mix: false, lr: 0.003, seed: 7 });
   const [busy, setBusy] = useState(false);
@@ -699,7 +754,19 @@ function Models({ models, setModels, selected, setSelected }) {
   const [tick, setTick] = useState(0);
   const [behavior, setBehavior] = useState(null);
   const update = (id, patch) => setModels((ms) => ms.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  const [note, setNote] = useState("");
+  const request = async (url, body) => {
+    try {
+      const { status } = await send(url, body);
+      setNote({ 200: "Done.", 202: "Trainer started. The model appears after imitation.", 409: "That model is already training.", 429: "All CPU cores are busy. Stop a model first." }[status] || "The server refused that (" + status + ").");
+      return status < 300;
+    } catch {
+      setNote("Could not reach server.js.");
+      return false;
+    }
+  };
   const add = () => {
+    if (LOCAL) return request("/models", form);
     setBusy(true);
     setTimeout(() => {
       const { players, mix, seed, lr } = form;
@@ -736,11 +803,13 @@ function Models({ models, setModels, selected, setSelected }) {
     <div class="card"><h3>New model</h3><div class="row">${number("players", "Players", 1)}${number("lr", "Learning rate", 0.001)}${number("seed", "Seed", 1)}
       <label><input type="checkbox" checked=${form.mix} onChange=${(e) => setForm({ ...form, mix: e.target.checked })} /> Mix 2 to Players</label>
       <button disabled=${busy || models.length >= 6 || form.players < 2 || form.players > 12} onClick=${add}>${busy ? "Studying the teacher…" : "Add model"}</button></div></div>
+    <p>${note}</p>
     <div class="row"><button disabled=${!models.length} onClick=${() => setRunning(!running)}>${running ? "Pause training" : "Train all"}</button><button onClick=${() => setBehavior(models.map((m) => ({ name: m.name, tally: analyze(botOf(m), m.players) })))} disabled=${!models.length || running}>Compare behavior</button></div>
     <div class="grid">${models.map((m, k) => html`<div key=${m.id} class=${"card" + (m.id === selected ? " active" : "")}>
       <h3 class=${"t" + k}>${m.name}</h3><div>${m.holes} self-play holes</div><progress class="wide" value=${m.chunks} max="10"></progress>
       <small>Latest win rate at ${SIZES.join(" / ")} players: ${m.history.length ? m.history.at(-1).bench.map((v) => v.toFixed(1) + "%").join(" / ") : "not tested yet"}</small>
-      <div class="row"><button onClick=${() => setSelected(m.id)}>Inspect</button><button onClick=${() => { setModels(models.filter((x) => x.id !== m.id)); setRunning(false); }}>Delete</button></div></div>`)}</div>
+      <div class="row"><button onClick=${() => setSelected(m.id)}>Inspect</button><button onClick=${async () => { if (m.disk && !(confirm("Delete this model file for good?") && (await request("/delete", { id: m.id })))) return; setModels((ms) => ms.filter((x) => x.id !== m.id)); setRunning(false); }}>Delete</button>
+      ${m.disk && LOCAL && html`<button onClick=${() => (m.running ? request("/stop", { id: m.id }) : request("/models", { players: m.players, lr: m.lr, seed: m.seed, mix: m.mix }))}>${m.running ? "Stop" : "Resume"}</button>`}</div></div>`)}</div>
     <div class="grid">${SIZES.map((n, i) => html`<${Line} key=${n} title=${"Win rate vs. hand-built bots, " + n + " players (%)"} mark=${100 / n} series=${lines((h) => h.bench[i])} />`)}
       <${Line} title="Self-play strokes per hole" series=${lines((h) => h.strokes)} />
       ${behavior && ["take", "keep", "match"].map((key) => html`<${Line} key=${key} labels=${VALUES} title=${{ take: "Takes the discard, no match (%)", keep: "Keeps a drawn card, no match (%)", match: "Uses a matching card (%)" }[key]} series=${behavior.map((b) => ({ name: b.name, data: b.tally.map((t) => (t[key][1] ? (100 * t[key][0]) / t[key][1] : 0)) }))} />`)}</div></div>`;
@@ -757,27 +826,39 @@ function App() {
       localStorage.setItem("models", JSON.stringify(models.map(({ learner, snaps, ...m }) => m)));
     } catch {}
   }, [stamp]);
+  const [every, setEvery] = useState(5);
+  const known = React.useRef(new Map());
   useEffect(() => {
     if (location.hostname !== "localhost") return;
+    const get = async (url) => (await fetch(url)).json();
+    let busy = false;
     const sync = async () => {
+      if (busy) return;
+      busy = true;
       try {
-        const files = await (await fetch("/models")).json();
+        const list = await get("/models");
+        const fresh = await Promise.all(list.filter((s) => known.current.get(s.id) !== s.holes).map((s) => get("/models/" + s.id)));
+        fresh.forEach((f) => known.current.set(f.id, f.holes));
         setModels((ms) => {
           const byId = new Map(ms.map((m) => [m.id, m]));
-          files.forEach((f) => {
-            const old = byId.get(f.id);
-            if (old && old.holes === f.holes) return;
-            const snaps = [...(old?.snaps || []).slice(-99), { label: f.holes + " holes", w: f.w }];
+          fresh.forEach((f) => {
+            const snaps = [...(byId.get(f.id)?.snaps || []).slice(-99), { label: f.holes + " holes", w: f.w }];
             byId.set(f.id, { ...f, disk: true, chunks: 0, sum: 0, snaps });
           });
-          return [...byId.values()];
+          list.forEach(({ id, running }) => {
+            const m = byId.get(id);
+            if (m && m.running !== running) byId.set(id, { ...m, running });
+          });
+          const next = [...byId.values()];
+          return next.length === ms.length && next.every((m, i) => m === ms[i]) ? ms : next;
         });
       } catch {}
+      busy = false;
     };
     sync();
-    const timer = setInterval(sync, 5000);
+    const timer = setInterval(sync, every * 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [every]);
   const load = ({ best }) => {
     const id = Date.now();
     setModels((ms) => [...ms, { id, name: "Loaded " + (ms.length + 1), players: 4, mix: false, lr: 0.003, seed: 7, w: best.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Loaded", w: best.w }] }]);
@@ -785,6 +866,7 @@ function App() {
   };
   return html`<main><h1>Play Nine Model Lab</h1>
     <div class="row">${["Models", "Watch it think", "Play", "Strategy", "Brain"].map((t) => html`<button key=${t} class=${tab === t ? "on" : ""} onClick=${() => setTab(t)}>${t}</button>`)}</div>
+    ${LOCAL && html`<div class="row"><label>Check the server every <input type="number" min="1" value=${every} onChange=${(e) => setEvery(Math.max(1, Number(e.target.value) || 5))} /> seconds</label></div>`}
     ${tab !== "Models" && models.length > 0 && html`<div class="row"><label>Model <select value=${model.id} onChange=${(e) => setSelected(Number(e.target.value))}>${models.map((m) => html`<option key=${m.id} value=${m.id}>${m.name}</option>`)}</select></label></div>`}
     <div hidden=${tab !== "Models"}><${Models} models=${models} setModels=${setModels} selected=${model?.id} setSelected=${setSelected} /></div>
     ${tab === "Watch it think" && html`<${Replay} run=${run} />`}

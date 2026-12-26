@@ -88,10 +88,13 @@ function encode(turn, players, card, phase, seen) {
 }
 function forward(w, x) {
   let k = 0;
+  const on = [];
+  for (let i = 0; i < IN; i++) if (x[i]) on.push(i);
   const hidden = [];
   for (let j = 0; j < HID; j++) {
     let sum = 0;
-    for (let i = 0; i < IN; i++) sum += w[k++] * x[i];
+    for (const i of on) sum += w[k + i] * x[i];
+    k += IN;
     hidden.push(Math.tanh(sum + w[k++]));
   }
   const out = [];
@@ -100,16 +103,16 @@ function forward(w, x) {
     for (let j = 0; j < HID; j++) sum += w[k++] * hidden[j];
     out.push(sum + w[k++]);
   }
-  return { hidden, out };
+  return { hidden, out, on };
 }
 function think(w, x, legal) {
-  const { hidden, out } = forward(w, x);
+  const { hidden, out, on } = forward(w, x);
   const top = Math.max(...legal.map((a) => out[a]));
   const exp = legal.map((a) => Math.exp(out[a] - top));
   const total = exp.reduce((a, b) => a + b, 0);
   const probs = Array(OUT).fill(0);
   legal.forEach((a, i) => (probs[a] = exp[i] / total));
-  return { hidden, probs, action: probs.indexOf(Math.max(...probs)) };
+  return { hidden, probs, on, action: probs.indexOf(Math.max(...probs)) };
 }
 const ACTIONS = (a) => a < 8 ? "replace " + where(a) : a < 16 ? "flip " + where(a - 8) : a === 16 ? "draw from the deck" : "skip";
 function takeTurn(turn, players, piles, bot, forced) {
@@ -129,12 +132,13 @@ function takeTurn(turn, players, piles, bot, forced) {
       if (bot.record) bot.record.push({ x: encode(turn, players, card, phase, seen), legal, a });
       return a;
     }
-    const t = think(bot.w, encode(turn, players, card, phase, seen), legal);
+    const x = encode(turn, players, card, phase, seen);
+    const t = think(bot.w, x, legal);
     brain.push({ ...t, phase, card });
     if (bot.record) {
       let roll = bot.random();
       const a = legal.find((o) => (roll -= t.probs[o]) <= 0) ?? t.action;
-      bot.record.push({ x: encode(turn, players, card, phase, seen), legal, a, p: t.probs[a], seat: turn });
+      bot.record.push({ x, legal, a, p: t.probs[a], seat: turn });
       return a;
     }
     return t.action;
@@ -364,7 +368,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         const miss = reward - predict(L.value, x);
         for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += 0.0005 * miss * x[i];
         L.value[IN] += 0.0005 * miss;
-        const { hidden, probs } = think(L.w, x, legal);
+        const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
         const push = (adv > 0 ? ratio < 1.2 : ratio > 0.8) ? adv * ratio : 0;
         const entropy = -legal.reduce((s, o) => s + probs[o] * Math.log(probs[o] + 1e-9), 0);
@@ -381,7 +385,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         for (let j = 0; j < HID; j++) {
           const d = blame[j] * (1 - hidden[j] * hidden[j]);
           const start = j * (IN + 1);
-          for (let i = 0; i < IN; i++) if (x[i]) grad[start + i] += d * x[i];
+          for (const i of on) grad[start + i] += d * x[i];
           grad[start + IN] += d;
         }
       }
