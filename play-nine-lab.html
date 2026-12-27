@@ -22,6 +22,47 @@ textarea{width:100%;height:90px}.hand button{padding:14px 0}.hand button:disable
 <script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.js"></script>
 <script>
 (function () {
+const LIST = [
+  ["method", "Training method", "reinforce", ["reinforce", "evolve"], "reinforce learns from each decision. evolve mutates a population and keeps the winners."],
+  ["imitate", "Imitate first", true, null, "Start by copying the hand-built bot. Off means random weights."],
+  ["imitationHoles", "Imitation decisions budget", 6000, [100, 20000], "Divided by players to get holes copied. Try 3000 to 10000."],
+  ["epochs", "Imitation passes", 12, [1, 40], "Times through the copied data. Try 8 to 16."],
+  ["maxRounds", "Stop after rounds", 0, [0, 100000], "Rounds or generations before stopping. 0 runs until you stop it."],
+  ["roundHoles", "Holes per round", 400, [50, 5000], "Self-play gathered before each update. Try 200 to 1000."],
+  ["saveEvery", "Rounds per save", 5, [1, 100], "How often to test and save. Try 5 to 20."],
+  ["benchHoles", "Test holes", 600, [100, 10000], "More gives a less noisy win rate but runs slower. Try 600 to 2400."],
+  ["optimizer", "Optimizer", "adam", ["adam", "rmsprop", "momentum", "sgd"], "adam adapts step size and keeps momentum. rmsprop only adapts. momentum and sgd do not adapt, so they usually need a larger learning rate."],
+  ["momentum", "Momentum", 0.9, [0, 0.999], "How much past direction carries over (adam, momentum). Try 0.8 to 0.95."],
+  ["beta2", "Step size memory", 0.999, [0.8, 0.9999], "Used by adam and rmsprop. Try 0.99 to 0.999."],
+  ["halfLife", "Learning rate half-life", 0, [0, 10000000], "Holes until the learning rate halves. 0 is off. Try 100000 to 500000."],
+  ["decay", "Weight decay", 0.01, [0, 1], "Pulls weights toward zero. Try 0 to 0.1."],
+  ["passes", "Passes per round", 3, [1, 10], "Times each batch of self-play is reused. Try 2 to 4."],
+  ["batch", "Batch size", 256, [16, 4096], "Decisions per weight update. Try 128 to 1024."],
+  ["clip", "Clip range", 0.2, [0.01, 1], "Limits how far one round changes behavior. Try 0.1 to 0.3."],
+  ["entropy", "Exploration bonus", 0.01, [0, 0.2], "Rewards trying other moves. Try 0.003 to 0.03."],
+  ["valueLr", "Value learning rate", 0.0005, [0, 0.01], "Speed of the score predictor. Try 0.0001 to 0.001."],
+  ["population", "Evolution: bots", 40, [12, 400], "Bots per generation. Try 40 to 100."],
+  ["games", "Evolution: rounds", 10, [1, 200], "Games per bot each generation. Try 10 to 40."],
+  ["mutation", "Evolution: mutation rate", 0.1, [0.001, 1], "Share of weights changed in a child. Try 0.02 to 0.2."],
+  ["teach", "Evolution: hand-bot weight", 0.5, [0, 1], "0 ranks bots only against each other, 1 only against the hand-built bot."],
+];
+const DEFAULTS = Object.fromEntries(LIST.map((o) => [o[0], o[2]]));
+function clean(raw = {}) {
+  return Object.fromEntries(LIST.map(([key, , base, range]) => {
+    const v = raw[key] ?? base;
+    if (typeof base === "boolean") return [key, !!v];
+    if (typeof base === "string") return [key, range.includes(v) ? v : base];
+    const n = Number.isFinite(Number(v)) ? Math.min(range[1], Math.max(range[0], Number(v))) : base;
+    return [key, Number.isInteger(base) ? Math.round(n) : n];
+  }));
+}
+const api = { LIST, DEFAULTS, clean };
+if (typeof module !== "undefined") module.exports = api;
+else window.Options = api;
+})();
+</script>
+<script>
+(function () {
 function makeDeck() {
   const deck = [];
   for (let v = 0; v <= 12; v++) for (let c = 0; c < 8; c++) deck.push(v);
@@ -356,7 +397,8 @@ function createLearner(w, seed = 7) {
   return { w: [...w], value: zeros(IN + 1), m: zeros(SIZE), v: zeros(SIZE), steps: 0, holes: 0, random: mulberry32(seed) };
 }
 const predict = (value, x) => x.reduce((s, xi, i) => s + value[i] * xi, value[IN]);
-function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
+function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
+  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999 } = o;
   const data = [];
   let total = 0;
   for (let h = 0; h < holes; h++) {
@@ -379,25 +421,25 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
   for (const d of data) square += (d.adv - mean) ** 2 / data.length;
   for (const d of data) d.adv = (d.adv - mean) / (Math.sqrt(square) + 1e-6);
   const base = (IN + 1) * HID;
-  for (let epoch = 0; epoch < 3; epoch++) {
+  for (let epoch = 0; epoch < passes; epoch++) {
     for (let n = data.length - 1; n > 0; n--) {
       const k = Math.floor(L.random() * (n + 1));
       [data[n], data[k]] = [data[k], data[n]];
     }
-    for (let from = 0; from < data.length; from += 256) {
-      const batch = data.slice(from, from + 256);
+    for (let from = 0; from < data.length; from += size) {
+      const batch = data.slice(from, from + size);
       const grad = new Float64Array(SIZE);
       for (const { x, legal, a, p, adv, reward } of batch) {
         const miss = reward - predict(L.value, x);
-        for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += 0.0005 * miss * x[i];
-        L.value[IN] += 0.0005 * miss;
+        for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += valueLr * miss * x[i];
+        L.value[IN] += valueLr * miss;
         const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
-        const push = (adv > 0 ? ratio < 1.2 : ratio > 0.8) ? adv * ratio : 0;
+        const push = (adv > 0 ? ratio < 1 + clip : ratio > 1 - clip) ? adv * ratio : 0;
         const entropy = -legal.reduce((s, o) => s + probs[o] * Math.log(probs[o] + 1e-9), 0);
         const blame = Array(HID).fill(0);
         for (const o of legal) {
-          const error = push * (probs[o] - (o === a ? 1 : 0)) + 0.01 * probs[o] * (Math.log(probs[o] + 1e-9) + entropy);
+          const error = push * (probs[o] - (o === a ? 1 : 0)) + bonus * probs[o] * (Math.log(probs[o] + 1e-9) + entropy);
           const start = base + o * (HID + 1);
           for (let j = 0; j < HID; j++) {
             blame[j] += error * L.w[start + j];
@@ -413,18 +455,20 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         }
       }
       L.steps++;
-      const c1 = 1 - 0.9 ** L.steps, c2 = 1 - 0.999 ** L.steps;
+      const c1 = 1 - momentum ** L.steps, c2 = 1 - beta2 ** L.steps;
       for (let i = 0; i < SIZE; i++) {
         const g = grad[i] / batch.length;
-        L.m[i] = 0.9 * L.m[i] + 0.1 * g;
-        L.v[i] = 0.999 * L.v[i] + 0.001 * g * g;
-        L.w[i] -= (rate * (L.m[i] / c1)) / (Math.sqrt(L.v[i] / c2) + 1e-8);
+        L.m[i] = momentum * L.m[i] + (optimizer === "adam" ? 1 - momentum : 1) * g;
+        L.v[i] = beta2 * L.v[i] + (1 - beta2) * g * g;
+        const scale = Math.sqrt(L.v[i] / c2) + 1e-8;
+        const step = { adam: L.m[i] / c1 / scale, rmsprop: g / scale, momentum: L.m[i], sgd: g }[optimizer];
+        L.w[i] -= rate * (decay * L.w[i] + step);
       }
     }
   }
   return total / holes;
 }
-const api = { generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
+const api = { forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
 if (typeof module !== "undefined") module.exports = api;
 else window.Golf = api;
 })();
@@ -697,6 +741,27 @@ function Meaning({ w }) {
   })}
     <${Bars} title="Average weight strength per input, by topic (×100)" labels=${groups.map((g) => g[0])} values=${strength} /></div>`;
 }
+function Race({ models }) {
+  const runs = models.map((m) => ({ name: m.name, points: m.history.map((h, i) => [h.holes ?? i * 2000, h.bench[0]]) }));
+  const all = runs.flatMap((r) => r.points);
+  if (!all.length) return null;
+  const end = Math.max(2000, ...all.map((p) => p[0])), top = Math.max(55, ...all.map((p) => p[1]));
+  const at = ([h, v]) => [10 + (h / end) * 580, 210 - (v / top) * 200];
+  return html`<div><h3>Race: 2-player win rate by holes played</h3><svg viewBox="0 0 600 220" width="100%">
+    <line x1="10" x2="590" y1=${at([0, 50])[1]} y2=${at([0, 50])[1]} stroke="gray" stroke-dasharray="4" />
+    ${runs.map((r, k) => html`<g key=${k} fill=${"hsl(" + k * 67 + " 70% 55%)"} stroke=${"hsl(" + k * 67 + " 70% 55%)"}><polyline fill="none" stroke-width="2" points=${r.points.map((p) => at(p).join()).join(" ")} />${r.points.length > 0 && html`<circle cx=${at(r.points.at(-1))[0]} cy=${at(r.points.at(-1))[1]} r="4" />`}</g>`)}
+  </svg><small>Dashed line is 50%. Right edge is ${end} holes. ${runs.map((r, k) => html`<span key=${k} style=${{ color: "hsl(" + k * 67 + " 70% 55%)", marginRight: 12 }}>${r.name}</span>`)}</small></div>`;
+}
+function Wall({ w }) {
+  const stuck = useMemo(() => {
+    const record = [], random = G.mulberry32(3);
+    for (let h = 0; h < 20; h++) G.playHole(h, [{ w, record, random }, { w, record, random }]);
+    const total = Array(G.HID).fill(0);
+    record.forEach((d) => G.forward(w, d.x).hidden.forEach((v, j) => (total[j] += Math.abs(v) > 0.99 ? 100 / record.length : 0)));
+    return total;
+  }, [w]);
+  return html`<div><h3>Neuron wall: how often each neuron is stuck</h3><div style=${{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 4 }}>${stuck.map((s, j) => html`<div key=${j} title=${"Neuron " + (j + 1)} style=${{ background: "rgba(230,120,40," + s / 100 + ")", border: "1px solid gray", textAlign: "center", padding: 6 }}>${s.toFixed(0)}%</div>`)}</div><small>Share of sampled decisions where the output is beyond ±0.99. Drag the snapshot slider to watch it change.</small></div>`;
+}
 function Brain({ snaps }) {
   const [at, setAt] = useState(null);
   const [diff, setDiff] = useState(false);
@@ -722,15 +787,16 @@ function Brain({ snaps }) {
     const box = e.target.getBoundingClientRect();
     setCell([Math.min(G.IN, Math.floor(((e.clientX - box.left) / box.width) * (G.IN + 1))), Math.min(G.HID - 1, Math.floor(((e.clientY - box.top) / box.height) * G.HID))]);
   };
-  const moved = snaps.map((s, n) => (n ? Math.sqrt(s.w.reduce((t, v, k) => t + (v - snaps[n - 1].w[k]) ** 2, 0)) : 0));
+  const moved = snaps.map((s, n) => (n && s.holes > snaps[n - 1].holes ? (2000 * Math.sqrt(s.w.reduce((t, v, k) => t + (v - snaps[n - 1].w[k]) ** 2, 0))) / (s.holes - snaps[n - 1].holes) : 0));
   return html`<div>
     
     <label class="wide">${snap.label} (snapshot ${i + 1} of ${snaps.length})<input type="range" min="0" max=${snaps.length - 1} value=${i} onChange=${(e) => setAt(Number(e.target.value) === snaps.length - 1 ? null : Number(e.target.value))} /></label>
     <${Meaning} w=${snap.w} />
+    <${Wall} w=${snap.w} />
     <details><summary>Raw weights</summary><div class="row"><label><input type="checkbox" checked=${diff} onChange=${(e) => setDiff(e.target.checked)} /> Show only what changed since the previous snapshot</label></div><p><small>Each row is a neuron, each column an input. Green is positive, orange negative, stronger color means bigger. Tap a cell to follow that weight.</small></p>
     <canvas ref=${canvas} class="wide" width="668" height="256" onClick=${pick}></canvas>
     <${Line} title=${"Neuron " + (cell[1] + 1) + " × " + (cell[0] === G.IN ? "bias" : inputName(cell[0]))} series=${[{ name: "Weight", data: snaps.map((s) => s.w[index]) }]} /></details>
-    <${Line} title="How far the whole brain moved per snapshot" series=${[{ name: "Change", data: moved }]} /></div>`;
+    <${Line} title="How far the whole brain moved per 2,000 holes" series=${[{ name: "Change", data: moved }]} /></div>`;
 }
 const SIZES = [2, 4, 6];
 const botOf = (m) => ({ id: m.id, same: false, w: m.w });
@@ -738,9 +804,9 @@ const test = (w) => SIZES.map((n) => G.benchmark({ same: false, w }, n, 600));
 function stored() {
   try {
     const saved = JSON.parse(localStorage.getItem("models"));
-    if (saved) return saved.map((m) => ({ ...m, snaps: [{ label: "Saved", w: m.w }] }));
+    if (saved) return saved.map((m) => ({ ...m, snaps: [{ label: "Saved", w: m.w, holes: m.holes }] }));
     const old = JSON.parse(localStorage.getItem("champion"));
-    return old ? [{ id: 1, name: "Old champion", players: 4, mix: false, lr: 0.003, seed: 7, w: old.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Saved", w: old.w }] }] : [];
+    return old ? [{ id: 1, name: "Old champion", players: 4, mix: false, lr: 0.003, seed: 7, w: old.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Saved", w: old.w, holes: 0 }] }] : [];
   } catch {
     return [];
   }
@@ -748,7 +814,7 @@ function stored() {
 const LOCAL = location.hostname === "localhost";
 const send = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 function Models({ models, setModels, selected, setSelected }) {
-  const [form, setForm] = useState({ players: 4, mix: false, lr: 0.003, seed: 7 });
+  const [form, setForm] = useState({ players: 4, mix: false, lr: 0.00025, seed: 7, opts: window.Options.DEFAULTS });
   const [busy, setBusy] = useState(false);
   const [running, setRunning] = useState(false);
   const [tick, setTick] = useState(0);
@@ -773,7 +839,7 @@ function Models({ models, setModels, selected, setSelected }) {
       const { w } = G.imitate(seed, Math.round(6000 / players), 12, players, mix);
       const id = Date.now();
       const name = (mix ? "2-" + players : players) + "p, lr " + lr + ", seed " + seed;
-      setModels((ms) => [...ms, { ...form, id, name, w, holes: 0, chunks: 0, sum: 0, history: [{ bench: test(w), strokes: null }], snaps: [{ label: "After imitation", w }] }]);
+      setModels((ms) => [...ms, { ...form, id, name, w, holes: 0, chunks: 0, sum: 0, history: [{ bench: test(w), strokes: null }], snaps: [{ label: "After imitation", w, holes: 0 }] }]);
       setSelected(id);
       setBusy(false);
     }, 50);
@@ -788,7 +854,7 @@ function Models({ models, setModels, selected, setSelected }) {
       const patch = { learner, w: [...learner.w], holes: m.holes + 200, chunks: m.chunks + 1, sum: m.sum + strokes };
       if (patch.chunks === 10) {
         patch.history = [...m.history, { bench: test(patch.w), strokes: patch.sum / 10 }];
-        patch.snaps = [...m.snaps.slice(-99), { label: patch.holes + " holes", w: patch.w }];
+        patch.snaps = [...m.snaps.slice(-99), { label: patch.holes + " holes", w: patch.w, holes: patch.holes }];
         patch.chunks = 0;
         patch.sum = 0;
       }
@@ -805,11 +871,16 @@ function Models({ models, setModels, selected, setSelected }) {
       <button disabled=${busy || models.length >= 6 || form.players < 2 || form.players > 12} onClick=${add}>${busy ? "Studying the teacher…" : "Add model"}</button></div></div>
     <p>${note}</p>
     <div class="row"><button disabled=${!models.length} onClick=${() => setRunning(!running)}>${running ? "Pause training" : "Train all"}</button><button onClick=${() => setBehavior(models.map((m) => ({ name: m.name, tally: analyze(botOf(m), m.players) })))} disabled=${!models.length || running}>Compare behavior</button></div>
+    ${LOCAL && html`<details><summary>All training settings</summary><div class="grid">${window.Options.LIST.map(([key, label, base, range, help]) => {
+      const set = (v) => setForm({ ...form, opts: { ...form.opts, [key]: v } });
+      return html`<div key=${key}><label>${label} ${typeof base === "boolean" ? html`<input type="checkbox" checked=${form.opts[key]} onChange=${(e) => set(e.target.checked)} />` : typeof base === "string" ? html`<select value=${form.opts[key]} onChange=${(e) => set(e.target.value)}>${range.map((r) => html`<option key=${r}>${r}</option>`)}</select>` : html`<input type="number" step="any" min=${range[0]} max=${range[1]} value=${form.opts[key]} onChange=${(e) => set(e.target.value)} />`}</label><details><summary aria-label="Help">(?)</summary><small>${help}</small></details></div>`;
+    })}</div></details>`}
+    <${Race} models=${models} />
     <div class="grid">${models.map((m, k) => html`<div key=${m.id} class=${"card" + (m.id === selected ? " active" : "")}>
       <h3 class=${"t" + k}>${m.name}</h3><div>${m.holes} self-play holes</div><progress class="wide" value=${m.chunks} max="10"></progress>
       <small>Latest win rate at ${SIZES.join(" / ")} players: ${m.history.length ? m.history.at(-1).bench.map((v) => v.toFixed(1) + "%").join(" / ") : "not tested yet"}</small>
       <div class="row"><button onClick=${() => setSelected(m.id)}>Inspect</button><button onClick=${async () => { if (m.disk && !(confirm("Delete this model file for good?") && (await request("/delete", { id: m.id })))) return; setModels((ms) => ms.filter((x) => x.id !== m.id)); setRunning(false); }}>Delete</button>
-      ${m.disk && LOCAL && html`<button onClick=${() => (m.running ? request("/stop", { id: m.id }) : request("/models", { players: m.players, lr: m.lr, seed: m.seed, mix: m.mix }))}>${m.running ? "Stop" : "Resume"}</button>`}</div></div>`)}</div>
+      ${m.disk && LOCAL && html`<button onClick=${() => (m.running ? request("/stop", { id: m.id }) : request("/models", { players: m.players, lr: m.lr, seed: m.seed, mix: m.mix, opts: m.opts }))}>${m.running ? "Stop" : "Resume"}</button>`}</div></div>`)}</div>
     <div class="grid">${SIZES.map((n, i) => html`<${Line} key=${n} title=${"Win rate vs. hand-built bots, " + n + " players (%)"} mark=${100 / n} series=${lines((h) => h.bench[i])} />`)}
       <${Line} title="Self-play strokes per hole" series=${lines((h) => h.strokes)} />
       ${behavior && ["take", "keep", "match"].map((key) => html`<${Line} key=${key} labels=${VALUES} title=${{ take: "Takes the discard, no match (%)", keep: "Keeps a drawn card, no match (%)", match: "Uses a matching card (%)" }[key]} series=${behavior.map((b) => ({ name: b.name, data: b.tally.map((t) => (t[key][1] ? (100 * t[key][0]) / t[key][1] : 0)) }))} />`)}</div></div>`;
@@ -842,7 +913,7 @@ function App() {
         setModels((ms) => {
           const byId = new Map(ms.map((m) => [m.id, m]));
           fresh.forEach((f) => {
-            const snaps = [...(byId.get(f.id)?.snaps || []).slice(-99), { label: f.holes + " holes", w: f.w }];
+            const snaps = [...(byId.get(f.id)?.snaps || []).slice(-99), { label: f.holes + " holes", w: f.w, holes: f.holes }];
             byId.set(f.id, { ...f, disk: true, chunks: 0, sum: 0, snaps });
           });
           list.forEach(({ id, running }) => {
@@ -861,7 +932,7 @@ function App() {
   }, [every]);
   const load = ({ best }) => {
     const id = Date.now();
-    setModels((ms) => [...ms, { id, name: "Loaded " + (ms.length + 1), players: 4, mix: false, lr: 0.003, seed: 7, w: best.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Loaded", w: best.w }] }]);
+    setModels((ms) => [...ms, { id, name: "Loaded " + (ms.length + 1), players: 4, mix: false, lr: 0.003, seed: 7, w: best.w, holes: 0, chunks: 0, sum: 0, history: [], snaps: [{ label: "Loaded", w: best.w, holes: 0 }] }]);
     setSelected(id);
   };
   return html`<main><h1>Play Nine Model Lab</h1>

@@ -333,7 +333,8 @@ function createLearner(w, seed = 7) {
   return { w: [...w], value: zeros(IN + 1), m: zeros(SIZE), v: zeros(SIZE), steps: 0, holes: 0, random: mulberry32(seed) };
 }
 const predict = (value, x) => x.reduce((s, xi, i) => s + value[i] * xi, value[IN]);
-function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
+function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
+  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999 } = o;
   const data = [];
   let total = 0;
   for (let h = 0; h < holes; h++) {
@@ -356,25 +357,25 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
   for (const d of data) square += (d.adv - mean) ** 2 / data.length;
   for (const d of data) d.adv = (d.adv - mean) / (Math.sqrt(square) + 1e-6);
   const base = (IN + 1) * HID;
-  for (let epoch = 0; epoch < 3; epoch++) {
+  for (let epoch = 0; epoch < passes; epoch++) {
     for (let n = data.length - 1; n > 0; n--) {
       const k = Math.floor(L.random() * (n + 1));
       [data[n], data[k]] = [data[k], data[n]];
     }
-    for (let from = 0; from < data.length; from += 256) {
-      const batch = data.slice(from, from + 256);
+    for (let from = 0; from < data.length; from += size) {
+      const batch = data.slice(from, from + size);
       const grad = new Float64Array(SIZE);
       for (const { x, legal, a, p, adv, reward } of batch) {
         const miss = reward - predict(L.value, x);
-        for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += 0.0005 * miss * x[i];
-        L.value[IN] += 0.0005 * miss;
+        for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += valueLr * miss * x[i];
+        L.value[IN] += valueLr * miss;
         const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
-        const push = (adv > 0 ? ratio < 1.2 : ratio > 0.8) ? adv * ratio : 0;
+        const push = (adv > 0 ? ratio < 1 + clip : ratio > 1 - clip) ? adv * ratio : 0;
         const entropy = -legal.reduce((s, o) => s + probs[o] * Math.log(probs[o] + 1e-9), 0);
         const blame = Array(HID).fill(0);
         for (const o of legal) {
-          const error = push * (probs[o] - (o === a ? 1 : 0)) + 0.01 * probs[o] * (Math.log(probs[o] + 1e-9) + entropy);
+          const error = push * (probs[o] - (o === a ? 1 : 0)) + bonus * probs[o] * (Math.log(probs[o] + 1e-9) + entropy);
           const start = base + o * (HID + 1);
           for (let j = 0; j < HID; j++) {
             blame[j] += error * L.w[start + j];
@@ -390,18 +391,20 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false) {
         }
       }
       L.steps++;
-      const c1 = 1 - 0.9 ** L.steps, c2 = 1 - 0.999 ** L.steps;
+      const c1 = 1 - momentum ** L.steps, c2 = 1 - beta2 ** L.steps;
       for (let i = 0; i < SIZE; i++) {
         const g = grad[i] / batch.length;
-        L.m[i] = 0.9 * L.m[i] + 0.1 * g;
-        L.v[i] = 0.999 * L.v[i] + 0.001 * g * g;
-        L.w[i] -= (rate * (L.m[i] / c1)) / (Math.sqrt(L.v[i] / c2) + 1e-8);
+        L.m[i] = momentum * L.m[i] + (optimizer === "adam" ? 1 - momentum : 1) * g;
+        L.v[i] = beta2 * L.v[i] + (1 - beta2) * g * g;
+        const scale = Math.sqrt(L.v[i] / c2) + 1e-8;
+        const step = { adam: L.m[i] / c1 / scale, rmsprop: g / scale, momentum: L.m[i], sgd: g }[optimizer];
+        L.w[i] -= rate * (decay * L.w[i] + step);
       }
     }
   }
   return total / holes;
 }
-const api = { generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
+const api = { forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
 if (typeof module !== "undefined") module.exports = api;
 else window.Golf = api;
 })();

@@ -4,6 +4,7 @@ const http = require("http");
 const path = require("path");
 const { spawn } = require("child_process");
 
+const O = require("./options.js");
 const PORT = 8000;
 const running = new Map();
 const fileFor = ({ players, lr, seed, mix }) => `model-${players}p${mix ? "-mix" : ""}-lr${lr}-seed${seed}.json`;
@@ -11,13 +12,16 @@ const files = () => fs.readdirSync(__dirname).filter((f) => f.startsWith("model-
 const read = (file) => JSON.parse(fs.readFileSync(path.join(__dirname, file)));
 const models = () => files().map((f) => ({ ...read(f), running: running.has(f) }));
 
-function start({ players, lr, seed, mix }) {
+function start({ players, lr, seed, mix, opts }) {
   const valid = Number.isInteger(players) && players >= 2 && players <= 12 && Number.isInteger(seed) && lr > 0 && lr <= 0.1;
   if (!valid) return 400;
-  const file = fileFor({ players, lr, seed, mix });
+  const settings = O.clean(opts);
+  const custom = JSON.stringify(settings) !== JSON.stringify(O.DEFAULTS);
+  const tag = custom ? "-c" + require("crypto").createHash("md5").update(JSON.stringify(settings)).digest("hex").slice(0, 6) : "";
+  const file = fileFor({ players, lr, seed, mix }).replace(".json", tag + ".json");
   if (running.has(file)) return 409;
   if (running.size >= Math.max(1, os.cpus().length - 1)) return 429;
-  const child = spawn(process.execPath, ["train.js", players, lr, seed, mix ? 1 : 0].map(String), { cwd: __dirname, stdio: "inherit" });
+  const child = spawn(process.execPath, ["train.js", players, lr, seed, mix ? 1 : 0, JSON.stringify(settings), file].map(String), { cwd: __dirname, stdio: "inherit" });
   running.set(file, child);
   child.on("exit", () => running.delete(file));
   return 202;
@@ -27,7 +31,10 @@ function change(id, remove) {
   const file = files().find((f) => read(f).id === id);
   if (!file) return 404;
   running.get(file)?.kill();
-  if (remove) fs.unlinkSync(path.join(__dirname, file));
+  if (remove) {
+    fs.unlinkSync(path.join(__dirname, file));
+    fs.rmSync(path.join(__dirname, file.replace("model-", "state-")), { force: true });
+  }
   return 200;
 }
 

@@ -1,33 +1,65 @@
 const fs = require("fs");
 const G = require("./engine.js");
+const O = require("./options.js");
 
-const [players = 4, lr = 0.003, seed = 7, mix = 0] = process.argv.slice(2).map(Number);
-const name = `${mix ? "2-" + players : players}p, lr ${lr}, seed ${seed}`;
-const file = `model-${players}p${mix ? "-mix" : ""}-lr${lr}-seed${seed}.json`;
-const test = (w) => [2, 4, 6].map((n) => G.benchmark({ same: false, w }, n, 600));
-const save = (model) => {
-  fs.writeFileSync(file + ".tmp", JSON.stringify(model));
-  fs.renameSync(file + ".tmp", file);
+const args = process.argv.slice(2);
+const [players = 4, lr = 0.003, seed = 7, mix = 0] = args.slice(0, 4).map(Number);
+const file = args[5] || `model-${players}p${mix ? "-mix" : ""}-lr${lr}-seed${seed}.json`;
+const stateFile = file.replace("model-", "state-");
+const write = (target, data) => {
+  fs.writeFileSync(target + ".tmp", JSON.stringify(data));
+  fs.renameSync(target + ".tmp", target);
 };
 
-let model;
-if (fs.existsSync(file)) model = JSON.parse(fs.readFileSync(file));
-else {
-  const { w } = G.imitate(seed, Math.round(6000 / players), 12, players, !!mix);
-  model = { id: Date.now(), name, players, mix: !!mix, lr, seed, same: false, w, holes: 0, history: [{ bench: test(w), strokes: null }] };
-  save(model);
+let model = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : null;
+const opts = O.clean(model ? model.opts || { decay: model.decay || 0 } : JSON.parse(args[4] || "{}"));
+const test = (w) => [2, 4, 6].map((n) => G.benchmark({ same: false, w }, n, opts.benchHoles));
+if (!model) {
+  const holes = opts.imitate ? Math.round(opts.imitationHoles / players) : 0;
+  const { w } = G.imitate(seed, holes, opts.epochs, players, !!mix);
+  const tag = file.match(/-c(\w{6})\.json$/);
+  const name = `${mix ? "2-" + players : players}p, lr ${lr}, seed ${seed}${tag ? ", custom " + tag[1] : ""}`;
+  model = { id: Date.now(), name, players, mix: !!mix, lr, seed, opts, same: false, w, holes: 0, rounds: 0, history: [{ bench: test(w), strokes: null, holes: 0 }] };
+  write(file, model);
 }
-const learner = G.createLearner(model.w, seed + model.holes);
+model.rounds ??= Math.round(model.holes / opts.roundHoles);
 
-let sum = 0;
-for (let round = 1; ; round++) {
-  sum += G.reinforce(learner, 400, players, lr, !!mix);
-  if (round % 5 === 0) {
+const saved = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile)) : {};
+const state = saved.id === model.id ? saved : {};
+const evolving = opts.method === "evolve";
+const random = G.mulberry32(seed + model.holes);
+let learner, pop;
+if (evolving) {
+  const size = Math.max(opts.population, players);
+  pop = state.pop || (opts.imitate ? G.seeded(model.w, size, random) : G.firstGeneration(size, random));
+} else {
+  learner = G.createLearner(model.w, seed + model.holes);
+  learner.holes = model.holes;
+  if (state.m) Object.assign(learner, { value: state.value, m: state.m, v: state.v, steps: state.steps });
+}
+
+let sum = 0, count = 0;
+while (!opts.maxRounds || model.rounds < opts.maxRounds) {
+  model.rounds++;
+  if (evolving) {
+    const ranked = G.runGeneration(pop, opts.games, model.rounds, players, opts.teach);
+    model.w = ranked[0].w;
+    model.holes += opts.games * pop.length;
+    sum += ranked[0].avg;
+    pop = G.breed(ranked, opts.mutation, random, model.rounds * pop.length);
+  } else {
+    const rate = opts.halfLife ? lr * 0.5 ** (model.holes / opts.halfLife) : lr;
+    sum += G.reinforce(learner, opts.roundHoles, players, rate, !!mix, opts);
     model.w = [...learner.w];
-    model.holes += 2000;
-    model.history.push({ bench: test(model.w), strokes: sum / 5 });
-    save(model);
-    console.log(`${name}: ${model.holes} holes, ${(sum / 5).toFixed(2)} strokes, wins at 2/4/6: ${model.history.at(-1).bench.map((v) => v.toFixed(1)).join(" / ")}`);
-    sum = 0;
+    model.holes = learner.holes;
+  }
+  count++;
+  if (model.rounds % opts.saveEvery === 0 || model.rounds === opts.maxRounds) {
+    model.history.push({ bench: test(model.w), strokes: sum / count, holes: model.holes });
+    const { value, m, v, steps } = learner || {};
+    write(stateFile, { id: model.id, value, m, v, steps, pop });
+    write(file, model);
+    console.log(`${model.name}: ${model.holes} holes, wins at 2/4/6: ${model.history.at(-1).bench.map((x) => x.toFixed(1)).join(" / ")}`);
+    sum = count = 0;
   }
 }
