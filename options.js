@@ -18,6 +18,12 @@ const LIST = [
   ["clip", "Clip range", 0.2, [0.01, 1], "Limits how far one round changes behavior. Try 0.1 to 0.3."],
   ["entropy", "Exploration bonus", 0.01, [0, 0.2], "Rewards trying other moves. Try 0.003 to 0.03."],
   ["valueLr", "Value learning rate", 0.0005, [0, 0.01], "Speed of the score predictor. Try 0.0001 to 0.001."],
+  ["pastShare", "Past-self games", 0, [0, 0.9], "Share of training holes played against older copies of this model. 0 is off. Try 0.2 to 0.5."],
+  ["snapshotEvery", "Holes between copies", 50000, [2000, 10000000], "How often a copy is kept as a future opponent. Try 20000 to 100000."],
+  ["poolSize", "Copies kept", 10, [1, 50], "The oldest is dropped when full. Try 5 to 20."],
+  ["botShare", "Hand-bot games", 0, [0, 0.9], "Share of training holes played against the hand-built bot. 0 keeps the model independent. Try 0.2 to 0.4."],
+  ["extraInputs", "Extra inputs", false, null, "Adds 23 inputs: which columns the card would match, whether this is your final turn, and the next player's visible cards. Applies to new models."],
+  ["reward", "Reward", "margin", ["margin", "win"], "margin rewards scoring lower than opponents by as much as possible. win rewards only having the lowest score on a hole."],
   ["population", "Evolution: bots", 40, [12, 400], "Bots per generation. Try 40 to 100."],
   ["games", "Evolution: rounds", 10, [1, 200], "Games per bot each generation. Try 10 to 40."],
   ["mutation", "Evolution: mutation rate", 0.1, [0.001, 1], "Share of weights changed in a child. Try 0.02 to 0.2."],
@@ -30,7 +36,7 @@ function clean(raw = {}) {
     if (typeof base === "boolean") return [key, !!v];
     if (typeof base === "string") return [key, range.includes(v) ? v : base];
     const n = Number.isFinite(Number(v)) ? Math.min(range[1], Math.max(range[0], Number(v))) : base;
-    return [key, Number.isInteger(base) ? Math.round(n) : n];
+    return [key, Number.isInteger(base) && !key.endsWith("Share") ? Math.round(n) : n];
   }));
 }
 const api = { LIST, DEFAULTS, clean };

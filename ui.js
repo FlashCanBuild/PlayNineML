@@ -116,7 +116,7 @@ function Strategy({ run, setRun, seats }) {
   function load() {
     try {
       const m = JSON.parse(text);
-      if (m.w.length !== (G.IN + 1) * G.HID + (G.HID + 1) * 18) throw new Error();
+      if (m.w.length !== G.SIZE && m.w.length !== G.SIZE + G.HID * G.EXTRA) throw new Error();
       setRun({ pop: null, history: [], best: { id: "loaded", parent: null, same: !!m.same, w: m.w } });
       setNote("Model loaded.");
     } catch {
@@ -223,6 +223,7 @@ function wants(w, x, legal) {
     const start = j * (G.IN + 1);
     let sum = w[start + G.IN];
     for (let i = 0; i < G.IN; i++) if (x[i]) sum += w[start + i] * x[i];
+    if (w.length > G.SIZE) for (let i = 0; i < G.EXTRA; i++) sum += w[G.SIZE + j * G.EXTRA + i] * x[G.IN + i];
     hidden.push(Math.tanh(sum));
   }
   const out = legal.map((o) => {
@@ -337,6 +338,18 @@ function stored() {
 }
 const LOCAL = location.hostname === "localhost";
 const send = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+function Archive({ models, request }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState([]);
+  const load = () => fetch("/archived").then((r) => r.json()).then(setList).catch(() => {});
+  useEffect(() => {
+    if (open) load();
+  }, [open, models.length]);
+  return html`<details onToggle=${(e) => setOpen(e.target.open)}><summary>Archived models</summary>
+    ${list.length === 0 && html`<small>Nothing archived.</small>`}
+    ${list.map((m) => html`<div class="row" key=${m.id}><span>${m.name} (${m.holes} holes)</span><button onClick=${async () => { await request("/restore", { id: m.id }); load(); }}>Restore</button></div>`)}
+  </details>`;
+}
 function Models({ models, setModels, selected, setSelected }) {
   const [form, setForm] = useState({ players: 4, mix: false, lr: 0.00025, seed: 7, opts: window.Options.DEFAULTS });
   const [busy, setBusy] = useState(false);
@@ -399,11 +412,14 @@ function Models({ models, setModels, selected, setSelected }) {
       const set = (v) => setForm({ ...form, opts: { ...form.opts, [key]: v } });
       return html`<div key=${key}><label>${label} ${typeof base === "boolean" ? html`<input type="checkbox" checked=${form.opts[key]} onChange=${(e) => set(e.target.checked)} />` : typeof base === "string" ? html`<select value=${form.opts[key]} onChange=${(e) => set(e.target.value)}>${range.map((r) => html`<option key=${r}>${r}</option>`)}</select>` : html`<input type="number" step="any" min=${range[0]} max=${range[1]} value=${form.opts[key]} onChange=${(e) => set(e.target.value)} />`}</label><details><summary aria-label="Help">(?)</summary><small>${help}</small></details></div>`;
     })}</div></details>`}
+    ${LOCAL && html`<${Archive} models=${models} request=${request} />`}
     <${Race} models=${models} />
     <div class="grid">${models.map((m, k) => html`<div key=${m.id} class=${"card" + (m.id === selected ? " active" : "")}>
       <h3 class=${"t" + k}>${m.name}</h3><div>${m.holes} self-play holes</div><progress class="wide" value=${m.chunks} max="10"></progress>
       <small>Latest win rate at ${SIZES.join(" / ")} players: ${m.history.length ? m.history.at(-1).bench.map((v) => v.toFixed(1) + "%").join(" / ") : "not tested yet"}</small>
+      ${m.history.at(-1)?.styles && html`<small>2-player win rate against other styles: rusher ${m.history.at(-1).styles.rusher.toFixed(1)}%, patient ${m.history.at(-1).styles.patient.toFixed(1)}%</small>`}
       <div class="row"><button onClick=${() => setSelected(m.id)}>Inspect</button><button onClick=${async () => { if (m.disk && !(confirm("Delete this model file for good?") && (await request("/delete", { id: m.id })))) return; setModels((ms) => ms.filter((x) => x.id !== m.id)); setRunning(false); }}>Delete</button>
+      ${m.disk && LOCAL && !m.running && html`<button onClick=${async () => { if (!(await request("/archive", { id: m.id }))) setModels((ms) => ms.filter((x) => x.id !== m.id)); }}>Archive</button>`}
       ${m.disk && LOCAL && html`<button onClick=${() => (m.running ? request("/stop", { id: m.id }) : request("/models", { players: m.players, lr: m.lr, seed: m.seed, mix: m.mix, opts: m.opts }))}>${m.running ? "Stop" : "Resume"}</button>`}</div></div>`)}</div>
     <div class="grid">${SIZES.map((n, i) => html`<${Line} key=${n} title=${"Win rate vs. hand-built bots, " + n + " players (%)"} mark=${100 / n} series=${lines((h) => h.bench[i])} />`)}
       <${Line} title="Self-play strokes per hole" series=${lines((h) => h.strokes)} />
@@ -434,6 +450,7 @@ function App() {
         const list = await get("/models");
         const fresh = await Promise.all(list.filter((s) => known.current.get(s.id) !== s.holes).map((s) => get("/models/" + s.id)));
         fresh.forEach((f) => known.current.set(f.id, f.holes));
+        [...known.current.keys()].filter((id) => !list.some((s) => s.id === id)).forEach((id) => known.current.delete(id));
         setModels((ms) => {
           const byId = new Map(ms.map((m) => [m.id, m]));
           fresh.forEach((f) => {
@@ -444,7 +461,8 @@ function App() {
             const m = byId.get(id);
             if (m && m.running !== running) byId.set(id, { ...m, running });
           });
-          const next = [...byId.values()];
+          const onDisk = new Set(list.map((s) => s.id));
+          const next = [...byId.values()].filter((m) => !m.disk || onDisk.has(m.id));
           return next.length === ms.length && next.every((m, i) => m === ms[i]) ? ms : next;
         });
       } catch {}

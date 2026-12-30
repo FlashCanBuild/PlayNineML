@@ -69,6 +69,8 @@ const matched = (p, i) => p.up[i] && p.up[(i + 4) % 8] && p.cards[i] === p.cards
 const GROUPS = [["Your cards", 120], ["Card in hand", 14], ["Next player", 15], ["Unseen counts", 14], ["Situation", 4]];
 const IN = 167, HID = 32, OUT = 18;
 const SIZE = (IN + 1) * HID + (HID + 1) * OUT;
+const EXTRA = 23;
+const STYLES = { rusher: { same: false, hope: 4, deny: 1, end: 10, explore: 6, draw: 4.5 }, patient: { same: false, hope: 5.4, deny: 2, end: 3, explore: -2, draw: 3 } };
 const BENCH = { same: false, hope: 5.4, deny: 2, end: 3, explore: 1, draw: 4.5 };
 const index = (v) => (v === -5 ? 0 : v + 1);
 const oneHot = (v) => Array.from({ length: 14 }, (_, i) => +(v !== null && index(v) === i));
@@ -84,6 +86,11 @@ function encode(turn, players, card, phase, seen) {
   for (let v = -5; v <= 12; v = v === -5 ? 0 : v + 1) x.push(seen.left[v] / copies(v));
   const others = players.filter((_, i) => i !== turn).map((o) => estimate(o, seen));
   x.push(phase, estimate(p, seen) / 50, Math.min(...others) / 50, players.length / 6);
+  p.cards.forEach((c, i) => x.push(+(p.up[(i + 4) % 8] && p.cards[(i + 4) % 8] === card && !(p.up[i] && c === card))));
+  x.push(+players.some((o, i) => i !== turn && o.up.every(Boolean)));
+  const shown = Array(14).fill(0);
+  next.cards.forEach((c, i) => { if (next.up[i]) shown[index(c)] += 0.25; });
+  x.push(...shown);
   return x;
 }
 function forward(w, x) {
@@ -95,6 +102,7 @@ function forward(w, x) {
     let sum = 0;
     for (const i of on) sum += w[k + i] * x[i];
     k += IN;
+    if (w.length > SIZE) for (let i = 0; i < EXTRA; i++) sum += w[SIZE + j * EXTRA + i] * x[IN + i];
     hidden.push(Math.tanh(sum + w[k++]));
   }
   const out = [];
@@ -326,26 +334,36 @@ function duel(bot, rival, seats, base, deals) {
     }
   return { win: (100 * wins) / (deals * seats), diff: diff / (deals * seats) };
 }
-const benchmark = (bot, seats = 2, holes = 1200) => duel(bot, BENCH, seats, 9000000, Math.floor(holes / seats)).win;
+const benchmark = (bot, seats = 2, holes = 1200, rival = BENCH) => duel(bot, rival, seats, 9000000, Math.floor(holes / seats)).win;
 const tableSize = (seats, mix, random) => (mix ? 2 + Math.floor(random() * (seats - 1)) : seats);
 function createLearner(w, seed = 7) {
   const zeros = (n) => Array(n).fill(0);
-  return { w: [...w], value: zeros(IN + 1), m: zeros(SIZE), v: zeros(SIZE), steps: 0, holes: 0, random: mulberry32(seed) };
+  return { w: [...w], value: zeros(IN + 1 + (w.length > SIZE ? EXTRA : 0)), m: zeros(w.length), v: zeros(w.length), steps: 0, holes: 0, random: mulberry32(seed) };
 }
-const predict = (value, x) => x.reduce((s, xi, i) => s + value[i] * xi, value[IN]);
+const predict = (value, x) => {
+  let s = value[IN];
+  for (let i = 0; i < IN; i++) s += value[i] * x[i];
+  for (let i = IN + 1; i < value.length; i++) s += value[i] * x[i - 1];
+  return s;
+};
 function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
-  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999 } = o;
+  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999, pastShare = 0, botShare = 0, reward: goal = "margin" } = o;
   const data = [];
   let total = 0;
   for (let h = 0; h < holes; h++) {
     const record = [];
     const bot = { same: false, w: L.w, record, random: L.random };
     const n = tableSize(seats, mix, L.random);
-    const scores = playHole(20000000 + L.holes++, Array(n).fill(bot));
+    const hand = botShare && L.random() < botShare ? BENCH : null;
+    const past = hand || (L.pool?.length && L.random() < pastShare ? { same: false, w: L.pool[Math.floor(L.random() * L.pool.length)], record: [], random: L.random } : null);
+    const bots = Array(n).fill(past || bot);
+    if (past) bots[h % n] = bot;
+    const scores = playHole(20000000 + L.holes++, bots);
     const sum = scores.reduce((a, b) => a + b, 0);
     total += sum / n;
     for (const d of record) {
-      d.reward = ((sum - scores[d.seat]) / (n - 1) - scores[d.seat]) / 20;
+      const low = Math.min(...scores);
+      d.reward = goal === "win" ? (scores[d.seat] === low ? 1 / scores.filter((s) => s === low).length : 0) - 1 / n : ((sum - scores[d.seat]) / (n - 1) - scores[d.seat]) / 20;
       data.push(d);
     }
   }
@@ -364,11 +382,12 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
     }
     for (let from = 0; from < data.length; from += size) {
       const batch = data.slice(from, from + size);
-      const grad = new Float64Array(SIZE);
+      const grad = new Float64Array(L.w.length);
       for (const { x, legal, a, p, adv, reward } of batch) {
         const miss = reward - predict(L.value, x);
         for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += valueLr * miss * x[i];
         L.value[IN] += valueLr * miss;
+        for (let i = IN + 1; i < L.value.length; i++) L.value[i] += valueLr * miss * x[i - 1];
         const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
         const push = (adv > 0 ? ratio < 1 + clip : ratio > 1 - clip) ? adv * ratio : 0;
@@ -388,11 +407,12 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
           const start = j * (IN + 1);
           for (const i of on) grad[start + i] += d * x[i];
           grad[start + IN] += d;
+          if (L.w.length > SIZE) for (let i = 0; i < EXTRA; i++) grad[SIZE + j * EXTRA + i] += d * x[IN + i];
         }
       }
       L.steps++;
       const c1 = 1 - momentum ** L.steps, c2 = 1 - beta2 ** L.steps;
-      for (let i = 0; i < SIZE; i++) {
+      for (let i = 0; i < L.w.length; i++) {
         const g = grad[i] / batch.length;
         L.m[i] = momentum * L.m[i] + (optimizer === "adam" ? 1 - momentum : 1) * g;
         L.v[i] = beta2 * L.v[i] + (1 - beta2) * g * g;
@@ -404,7 +424,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
   }
   return total / holes;
 }
-const api = { forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
+const api = { EXTRA, SIZE, STYLES, forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
 if (typeof module !== "undefined") module.exports = api;
 else window.Golf = api;
 })();

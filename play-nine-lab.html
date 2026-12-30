@@ -41,6 +41,12 @@ const LIST = [
   ["clip", "Clip range", 0.2, [0.01, 1], "Limits how far one round changes behavior. Try 0.1 to 0.3."],
   ["entropy", "Exploration bonus", 0.01, [0, 0.2], "Rewards trying other moves. Try 0.003 to 0.03."],
   ["valueLr", "Value learning rate", 0.0005, [0, 0.01], "Speed of the score predictor. Try 0.0001 to 0.001."],
+  ["pastShare", "Past-self games", 0, [0, 0.9], "Share of training holes played against older copies of this model. 0 is off. Try 0.2 to 0.5."],
+  ["snapshotEvery", "Holes between copies", 50000, [2000, 10000000], "How often a copy is kept as a future opponent. Try 20000 to 100000."],
+  ["poolSize", "Copies kept", 10, [1, 50], "The oldest is dropped when full. Try 5 to 20."],
+  ["botShare", "Hand-bot games", 0, [0, 0.9], "Share of training holes played against the hand-built bot. 0 keeps the model independent. Try 0.2 to 0.4."],
+  ["extraInputs", "Extra inputs", false, null, "Adds 23 inputs: which columns the card would match, whether this is your final turn, and the next player's visible cards. Applies to new models."],
+  ["reward", "Reward", "margin", ["margin", "win"], "margin rewards scoring lower than opponents by as much as possible. win rewards only having the lowest score on a hole."],
   ["population", "Evolution: bots", 40, [12, 400], "Bots per generation. Try 40 to 100."],
   ["games", "Evolution: rounds", 10, [1, 200], "Games per bot each generation. Try 10 to 40."],
   ["mutation", "Evolution: mutation rate", 0.1, [0.001, 1], "Share of weights changed in a child. Try 0.02 to 0.2."],
@@ -53,7 +59,7 @@ function clean(raw = {}) {
     if (typeof base === "boolean") return [key, !!v];
     if (typeof base === "string") return [key, range.includes(v) ? v : base];
     const n = Number.isFinite(Number(v)) ? Math.min(range[1], Math.max(range[0], Number(v))) : base;
-    return [key, Number.isInteger(base) ? Math.round(n) : n];
+    return [key, Number.isInteger(base) && !key.endsWith("Share") ? Math.round(n) : n];
   }));
 }
 const api = { LIST, DEFAULTS, clean };
@@ -133,6 +139,8 @@ const matched = (p, i) => p.up[i] && p.up[(i + 4) % 8] && p.cards[i] === p.cards
 const GROUPS = [["Your cards", 120], ["Card in hand", 14], ["Next player", 15], ["Unseen counts", 14], ["Situation", 4]];
 const IN = 167, HID = 32, OUT = 18;
 const SIZE = (IN + 1) * HID + (HID + 1) * OUT;
+const EXTRA = 23;
+const STYLES = { rusher: { same: false, hope: 4, deny: 1, end: 10, explore: 6, draw: 4.5 }, patient: { same: false, hope: 5.4, deny: 2, end: 3, explore: -2, draw: 3 } };
 const BENCH = { same: false, hope: 5.4, deny: 2, end: 3, explore: 1, draw: 4.5 };
 const index = (v) => (v === -5 ? 0 : v + 1);
 const oneHot = (v) => Array.from({ length: 14 }, (_, i) => +(v !== null && index(v) === i));
@@ -148,6 +156,11 @@ function encode(turn, players, card, phase, seen) {
   for (let v = -5; v <= 12; v = v === -5 ? 0 : v + 1) x.push(seen.left[v] / copies(v));
   const others = players.filter((_, i) => i !== turn).map((o) => estimate(o, seen));
   x.push(phase, estimate(p, seen) / 50, Math.min(...others) / 50, players.length / 6);
+  p.cards.forEach((c, i) => x.push(+(p.up[(i + 4) % 8] && p.cards[(i + 4) % 8] === card && !(p.up[i] && c === card))));
+  x.push(+players.some((o, i) => i !== turn && o.up.every(Boolean)));
+  const shown = Array(14).fill(0);
+  next.cards.forEach((c, i) => { if (next.up[i]) shown[index(c)] += 0.25; });
+  x.push(...shown);
   return x;
 }
 function forward(w, x) {
@@ -159,6 +172,7 @@ function forward(w, x) {
     let sum = 0;
     for (const i of on) sum += w[k + i] * x[i];
     k += IN;
+    if (w.length > SIZE) for (let i = 0; i < EXTRA; i++) sum += w[SIZE + j * EXTRA + i] * x[IN + i];
     hidden.push(Math.tanh(sum + w[k++]));
   }
   const out = [];
@@ -390,26 +404,36 @@ function duel(bot, rival, seats, base, deals) {
     }
   return { win: (100 * wins) / (deals * seats), diff: diff / (deals * seats) };
 }
-const benchmark = (bot, seats = 2, holes = 1200) => duel(bot, BENCH, seats, 9000000, Math.floor(holes / seats)).win;
+const benchmark = (bot, seats = 2, holes = 1200, rival = BENCH) => duel(bot, rival, seats, 9000000, Math.floor(holes / seats)).win;
 const tableSize = (seats, mix, random) => (mix ? 2 + Math.floor(random() * (seats - 1)) : seats);
 function createLearner(w, seed = 7) {
   const zeros = (n) => Array(n).fill(0);
-  return { w: [...w], value: zeros(IN + 1), m: zeros(SIZE), v: zeros(SIZE), steps: 0, holes: 0, random: mulberry32(seed) };
+  return { w: [...w], value: zeros(IN + 1 + (w.length > SIZE ? EXTRA : 0)), m: zeros(w.length), v: zeros(w.length), steps: 0, holes: 0, random: mulberry32(seed) };
 }
-const predict = (value, x) => x.reduce((s, xi, i) => s + value[i] * xi, value[IN]);
+const predict = (value, x) => {
+  let s = value[IN];
+  for (let i = 0; i < IN; i++) s += value[i] * x[i];
+  for (let i = IN + 1; i < value.length; i++) s += value[i] * x[i - 1];
+  return s;
+};
 function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
-  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999 } = o;
+  const { passes = 3, batch: size = 256, clip = 0.2, entropy: bonus = 0.01, valueLr = 0.0005, decay = 0, optimizer = "adam", momentum = 0.9, beta2 = 0.999, pastShare = 0, botShare = 0, reward: goal = "margin" } = o;
   const data = [];
   let total = 0;
   for (let h = 0; h < holes; h++) {
     const record = [];
     const bot = { same: false, w: L.w, record, random: L.random };
     const n = tableSize(seats, mix, L.random);
-    const scores = playHole(20000000 + L.holes++, Array(n).fill(bot));
+    const hand = botShare && L.random() < botShare ? BENCH : null;
+    const past = hand || (L.pool?.length && L.random() < pastShare ? { same: false, w: L.pool[Math.floor(L.random() * L.pool.length)], record: [], random: L.random } : null);
+    const bots = Array(n).fill(past || bot);
+    if (past) bots[h % n] = bot;
+    const scores = playHole(20000000 + L.holes++, bots);
     const sum = scores.reduce((a, b) => a + b, 0);
     total += sum / n;
     for (const d of record) {
-      d.reward = ((sum - scores[d.seat]) / (n - 1) - scores[d.seat]) / 20;
+      const low = Math.min(...scores);
+      d.reward = goal === "win" ? (scores[d.seat] === low ? 1 / scores.filter((s) => s === low).length : 0) - 1 / n : ((sum - scores[d.seat]) / (n - 1) - scores[d.seat]) / 20;
       data.push(d);
     }
   }
@@ -428,11 +452,12 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
     }
     for (let from = 0; from < data.length; from += size) {
       const batch = data.slice(from, from + size);
-      const grad = new Float64Array(SIZE);
+      const grad = new Float64Array(L.w.length);
       for (const { x, legal, a, p, adv, reward } of batch) {
         const miss = reward - predict(L.value, x);
         for (let i = 0; i < IN; i++) if (x[i]) L.value[i] += valueLr * miss * x[i];
         L.value[IN] += valueLr * miss;
+        for (let i = IN + 1; i < L.value.length; i++) L.value[i] += valueLr * miss * x[i - 1];
         const { hidden, probs, on } = think(L.w, x, legal);
         const ratio = probs[a] / p;
         const push = (adv > 0 ? ratio < 1 + clip : ratio > 1 - clip) ? adv * ratio : 0;
@@ -452,11 +477,12 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
           const start = j * (IN + 1);
           for (const i of on) grad[start + i] += d * x[i];
           grad[start + IN] += d;
+          if (L.w.length > SIZE) for (let i = 0; i < EXTRA; i++) grad[SIZE + j * EXTRA + i] += d * x[IN + i];
         }
       }
       L.steps++;
       const c1 = 1 - momentum ** L.steps, c2 = 1 - beta2 ** L.steps;
-      for (let i = 0; i < SIZE; i++) {
+      for (let i = 0; i < L.w.length; i++) {
         const g = grad[i] / batch.length;
         L.m[i] = momentum * L.m[i] + (optimizer === "adam" ? 1 - momentum : 1) * g;
         L.v[i] = beta2 * L.v[i] + (1 - beta2) * g * g;
@@ -468,7 +494,7 @@ function reinforce(L, holes, seats, rate = 0.0005, mix = false, o = {}) {
   }
   return total / holes;
 }
-const api = { forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
+const api = { EXTRA, SIZE, STYLES, forward, generation, takeTurn, tableSize, createLearner, reinforce, GROUPS, IN, HID, BENCH, benchmark, duel, imitate, seeded, makeDeck, mulberry32, shuffle, score, playHole, runGeneration, firstGeneration, breed };
 if (typeof module !== "undefined") module.exports = api;
 else window.Golf = api;
 })();
@@ -592,7 +618,7 @@ function Strategy({ run, setRun, seats }) {
   function load() {
     try {
       const m = JSON.parse(text);
-      if (m.w.length !== (G.IN + 1) * G.HID + (G.HID + 1) * 18) throw new Error();
+      if (m.w.length !== G.SIZE && m.w.length !== G.SIZE + G.HID * G.EXTRA) throw new Error();
       setRun({ pop: null, history: [], best: { id: "loaded", parent: null, same: !!m.same, w: m.w } });
       setNote("Model loaded.");
     } catch {
@@ -699,6 +725,7 @@ function wants(w, x, legal) {
     const start = j * (G.IN + 1);
     let sum = w[start + G.IN];
     for (let i = 0; i < G.IN; i++) if (x[i]) sum += w[start + i] * x[i];
+    if (w.length > G.SIZE) for (let i = 0; i < G.EXTRA; i++) sum += w[G.SIZE + j * G.EXTRA + i] * x[G.IN + i];
     hidden.push(Math.tanh(sum));
   }
   const out = legal.map((o) => {
@@ -813,6 +840,18 @@ function stored() {
 }
 const LOCAL = location.hostname === "localhost";
 const send = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+function Archive({ models, request }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState([]);
+  const load = () => fetch("/archived").then((r) => r.json()).then(setList).catch(() => {});
+  useEffect(() => {
+    if (open) load();
+  }, [open, models.length]);
+  return html`<details onToggle=${(e) => setOpen(e.target.open)}><summary>Archived models</summary>
+    ${list.length === 0 && html`<small>Nothing archived.</small>`}
+    ${list.map((m) => html`<div class="row" key=${m.id}><span>${m.name} (${m.holes} holes)</span><button onClick=${async () => { await request("/restore", { id: m.id }); load(); }}>Restore</button></div>`)}
+  </details>`;
+}
 function Models({ models, setModels, selected, setSelected }) {
   const [form, setForm] = useState({ players: 4, mix: false, lr: 0.00025, seed: 7, opts: window.Options.DEFAULTS });
   const [busy, setBusy] = useState(false);
@@ -875,11 +914,14 @@ function Models({ models, setModels, selected, setSelected }) {
       const set = (v) => setForm({ ...form, opts: { ...form.opts, [key]: v } });
       return html`<div key=${key}><label>${label} ${typeof base === "boolean" ? html`<input type="checkbox" checked=${form.opts[key]} onChange=${(e) => set(e.target.checked)} />` : typeof base === "string" ? html`<select value=${form.opts[key]} onChange=${(e) => set(e.target.value)}>${range.map((r) => html`<option key=${r}>${r}</option>`)}</select>` : html`<input type="number" step="any" min=${range[0]} max=${range[1]} value=${form.opts[key]} onChange=${(e) => set(e.target.value)} />`}</label><details><summary aria-label="Help">(?)</summary><small>${help}</small></details></div>`;
     })}</div></details>`}
+    ${LOCAL && html`<${Archive} models=${models} request=${request} />`}
     <${Race} models=${models} />
     <div class="grid">${models.map((m, k) => html`<div key=${m.id} class=${"card" + (m.id === selected ? " active" : "")}>
       <h3 class=${"t" + k}>${m.name}</h3><div>${m.holes} self-play holes</div><progress class="wide" value=${m.chunks} max="10"></progress>
       <small>Latest win rate at ${SIZES.join(" / ")} players: ${m.history.length ? m.history.at(-1).bench.map((v) => v.toFixed(1) + "%").join(" / ") : "not tested yet"}</small>
+      ${m.history.at(-1)?.styles && html`<small>2-player win rate against other styles: rusher ${m.history.at(-1).styles.rusher.toFixed(1)}%, patient ${m.history.at(-1).styles.patient.toFixed(1)}%</small>`}
       <div class="row"><button onClick=${() => setSelected(m.id)}>Inspect</button><button onClick=${async () => { if (m.disk && !(confirm("Delete this model file for good?") && (await request("/delete", { id: m.id })))) return; setModels((ms) => ms.filter((x) => x.id !== m.id)); setRunning(false); }}>Delete</button>
+      ${m.disk && LOCAL && !m.running && html`<button onClick=${async () => { if (!(await request("/archive", { id: m.id }))) setModels((ms) => ms.filter((x) => x.id !== m.id)); }}>Archive</button>`}
       ${m.disk && LOCAL && html`<button onClick=${() => (m.running ? request("/stop", { id: m.id }) : request("/models", { players: m.players, lr: m.lr, seed: m.seed, mix: m.mix, opts: m.opts }))}>${m.running ? "Stop" : "Resume"}</button>`}</div></div>`)}</div>
     <div class="grid">${SIZES.map((n, i) => html`<${Line} key=${n} title=${"Win rate vs. hand-built bots, " + n + " players (%)"} mark=${100 / n} series=${lines((h) => h.bench[i])} />`)}
       <${Line} title="Self-play strokes per hole" series=${lines((h) => h.strokes)} />
@@ -910,6 +952,7 @@ function App() {
         const list = await get("/models");
         const fresh = await Promise.all(list.filter((s) => known.current.get(s.id) !== s.holes).map((s) => get("/models/" + s.id)));
         fresh.forEach((f) => known.current.set(f.id, f.holes));
+        [...known.current.keys()].filter((id) => !list.some((s) => s.id === id)).forEach((id) => known.current.delete(id));
         setModels((ms) => {
           const byId = new Map(ms.map((m) => [m.id, m]));
           fresh.forEach((f) => {
@@ -920,7 +963,8 @@ function App() {
             const m = byId.get(id);
             if (m && m.running !== running) byId.set(id, { ...m, running });
           });
-          const next = [...byId.values()];
+          const onDisk = new Set(list.map((s) => s.id));
+          const next = [...byId.values()].filter((m) => !m.disk || onDisk.has(m.id));
           return next.length === ms.length && next.every((m, i) => m === ms[i]) ? ms : next;
         });
       } catch {}
